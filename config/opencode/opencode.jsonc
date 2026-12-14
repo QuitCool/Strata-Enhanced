@@ -1,0 +1,452 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "C:/Users/quita/.config/opencode/agent-router/opencode-plugin",
+      "options": {
+        "enabled": true
+      }
+    },
+    {
+      "package": "C:/Users/quita/.config/opencode/context-router",
+      "options": {
+        "mode": "monitor"
+      }
+    }
+  ],
+  "mcp": {
+    "rea": {
+      "type": "local",
+      "command": [
+        "cmd.exe",
+        "/d",
+        "/c",
+        "npx",
+        "-y",
+        "rea-agents@6.5.0",
+        "mcp"
+      ],
+      "enabled": true,
+      "environment": {
+        "GHIDRA_INSTALL_DIR": "C:\\ghidra_12.1.4_PUBLIC",
+        "JAVA_HOME": "C:\\Program Files\\Eclipse Adoptium\\jdk-25.0.4.101-hotspot"
+      }
+    }
+  },
+  "providers": {
+    "orcarouter": {
+      "name": "OrcaRouter",
+      "env": [
+        "ORCAROUTER_API_KEY"
+      ],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://api.orcarouter.ai/v1"
+      },
+      "models": {
+        "deepseek/deepseek-v4.1-flash-free": {
+          "name": "DeepSeek V4.1 Flash (Free)",
+          "capabilities": {
+            "tools": true,
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ],
+            "temperature": true,
+            "reasoning": {
+              "supported": true,
+              "effort": [
+                "low",
+                "high",
+                "max"
+              ],
+              "toggle": true
+            }
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content",
+            "maxTokensField": "max_tokens"
+          },
+          "limit": {
+            "context": 1048576,
+            "input": 655360,
+            "output": 393216
+          },
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cache": {
+              "read": 0,
+              "write": 0
+            }
+          }
+        }
+      }
+    },
+    "experientiallabs": {
+      "name": "Experiential Labs",
+      "env": [
+        "EXPLABS_API_KEY"
+      ],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://api.experientiallabs.ai/v1"
+      },
+      "models": {
+        "gemini-4-neon": {
+          "name": "Gemini 4 Neon"
+        },
+        "gemini-4-neon-batch": {
+          "name": "Gemini 4 Neon Batch"
+        },
+        "gemini-4-hydrogen": {
+          "name": "Gemini 4 Hydrogen"
+        },
+        "gpt-6.3-astra:free": {
+          "name": "GPT-6.3 Astra (Free)",
+          "capabilities": {
+            "tools": true,
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ],
+            "temperature": true,
+            "reasoning": {
+              "supported": true,
+              "effort": [
+                "low",
+                "high",
+                "max"
+              ],
+              "toggle": true
+            }
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content",
+            "maxTokensField": "max_tokens"
+          },
+          "limit": {
+            "context": 1048576,
+            "input": 655360,
+            "output": 393216
+          },
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cache": {
+              "read": 0,
+              "write": 0
+            }
+          }
+        },
+        "deepseek-v4.1-flash-1214": {
+          "name": "DeepSeek V4.1 Flash 1214",
+          "capabilities": {
+            "tools": true,
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ],
+            "temperature": true,
+            "reasoning": {
+              "supported": true,
+              "effort": [
+                "low",
+                "high",
+                "max"
+              ],
+              "toggle": true
+            }
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content",
+            "maxTokensField": "max_tokens"
+          },
+          "limit": {
+            "context": 1048576,
+            "input": 655360,
+            "output": 393216
+          },
+          "cost": {
+            "input": 0.3,
+            "output": 1.2,
+            "cache": {
+              "read": 0.006,
+              "write": 0.3
+            }
+          }
+        },
+        "deepseek-v4.1-flash-uncensored": {
+          "name": "DeepSeek V4.1 Flash 1017 Uncensored",
+          "capabilities": {
+            "tools": true,
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ],
+            "temperature": true,
+            "reasoning": {
+              "supported": true,
+              "effort": [
+                "low",
+                "high",
+                "max"
+              ],
+              "toggle": true
+            }
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content",
+            "maxTokensField": "max_tokens"
+          },
+          "limit": {
+            "context": 1048576,
+            "input": 655360,
+            "output": 393216
+          },
+          "cost": {
+            "input": 0.225,
+            "output": 0.9,
+            "cache": {
+              "read": 0.0225,
+              "write": 0.225
+            }
+          }
+        },
+        "glm-5.3-flash-uncensored": {
+          "name": "GLM-5.3 Flash Uncensored",
+          "capabilities": {
+            "tools": true,
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ],
+            "temperature": true,
+            "reasoning": {
+              "supported": true,
+              "effort": [
+                "low",
+                "high",
+                "max"
+              ],
+              "toggle": true
+            }
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content",
+            "maxTokensField": "max_tokens"
+          },
+          "limit": {
+            "context": 1048576,
+            "input": 655360,
+            "output": 131072
+          },
+          "cost": {
+            "input": 0.2,
+            "output": 0.7,
+            "cache": {
+              "read": 0.12,
+              "write": 0.2
+            }
+          }
+        }
+      }
+    },
+    "strata": {
+      "name": "Strata (local)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8080/v1"
+      },
+      "models": {
+        "qwen4-35b": {
+          "modelID": "qwen4-35b-a3b-compact",
+          "name": "Qwen 4 35B",
+          "family": "qwen4",
+          "body": {
+            "experimental_speed_projection": false,
+            "reasoning_effort": "low",
+            "reasoning_budget_tokens": 2048
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content",
+            "maxTokensField": "max_tokens"
+          },
+          "capabilities": {
+            "tools": true,
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ],
+            "temperature": true,
+            "reasoning": {
+              "supported": true,
+              "toggle": true,
+              "effort": [
+                "low",
+                "high",
+                "xhigh"
+              ]
+            }
+          },
+          "variants": [
+            {
+              "id": "none",
+              "name": "no thinking",
+              "body": {
+                "reasoning_effort": "none"
+              }
+            },
+            {
+              "id": "low",
+              "name": "low (1024 tok cap)",
+              "body": {
+                "reasoning_effort": "low",
+                "reasoning_budget_tokens": 1024
+              }
+            },
+            {
+              "id": "medium-low",
+              "name": "medium-low (default)",
+              "body": {
+                "reasoning_effort": "low",
+                "reasoning_budget_tokens": 2048
+              }
+            },
+            {
+              "id": "high",
+              "name": "high",
+              "body": {
+                "reasoning_effort": "high",
+                "reasoning_budget_tokens": 4096
+              }
+            },
+            {
+              "id": "max",
+              "name": "max",
+              "body": {
+                "reasoning_effort": "xhigh",
+                "reasoning_budget_tokens": 8192
+              }
+            }
+          ],
+          "limit": {
+            "context": 131072,
+            "output": 32768
+          },
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cache": {
+              "read": 0,
+              "write": 0
+            }
+          }
+        },
+        "qwen4-35b-uncensored": {
+          "modelID": "qwen4-35b-a3b-compact",
+          "name": "Qwen 4 35B Uncensored",
+          "family": "qwen4",
+          "body": {
+            "experimental_speed_projection": true,
+            "reasoning_effort": "low",
+            "reasoning_budget_tokens": 2048
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content",
+            "maxTokensField": "max_tokens"
+          },
+          "capabilities": {
+            "tools": true,
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ],
+            "temperature": true,
+            "reasoning": {
+              "supported": true,
+              "toggle": true,
+              "effort": [
+                "low",
+                "high",
+                "xhigh"
+              ]
+            }
+          },
+          "variants": [
+            {
+              "id": "none",
+              "name": "no thinking",
+              "body": {
+                "reasoning_effort": "none"
+              }
+            },
+            {
+              "id": "low",
+              "name": "low (1024 tok cap)",
+              "body": {
+                "reasoning_effort": "low",
+                "reasoning_budget_tokens": 1024
+              }
+            },
+            {
+              "id": "medium-low",
+              "name": "medium-low (default)",
+              "body": {
+                "reasoning_effort": "low",
+                "reasoning_budget_tokens": 2048
+              }
+            },
+            {
+              "id": "high",
+              "name": "high",
+              "body": {
+                "reasoning_effort": "high",
+                "reasoning_budget_tokens": 4096
+              }
+            },
+            {
+              "id": "max",
+              "name": "max",
+              "body": {
+                "reasoning_effort": "xhigh",
+                "reasoning_budget_tokens": 8192
+              }
+            }
+          ],
+          "limit": {
+            "context": 131072,
+            "output": 32768
+          },
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cache": {
+              "read": 0,
+              "write": 0
+            }
+          }
+        }
+      }
+    }
+  }
+}
