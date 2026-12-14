@@ -278,8 +278,7 @@
           "family": "qwen4",
           "body": {
             "experimental_speed_projection": false,
-            "reasoning_effort": "low",
-            "reasoning_budget_tokens": 2048
+            "reasoning_effort": "none"
           },
           "compatibility": {
             "reasoningField": "reasoning_content",
@@ -308,7 +307,7 @@
           "variants": [
             {
               "id": "none",
-              "name": "no thinking",
+              "name": "no thinking (default)",
               "body": {
                 "reasoning_effort": "none"
               }
@@ -323,7 +322,7 @@
             },
             {
               "id": "medium-low",
-              "name": "medium-low (default)",
+              "name": "medium-low",
               "body": {
                 "reasoning_effort": "low",
                 "reasoning_budget_tokens": 2048
@@ -365,8 +364,7 @@
           "family": "qwen4",
           "body": {
             "experimental_speed_projection": true,
-            "reasoning_effort": "low",
-            "reasoning_budget_tokens": 2048
+            "reasoning_effort": "none"
           },
           "compatibility": {
             "reasoningField": "reasoning_content",
@@ -395,7 +393,7 @@
           "variants": [
             {
               "id": "none",
-              "name": "no thinking",
+              "name": "no thinking (default)",
               "body": {
                 "reasoning_effort": "none"
               }
@@ -410,7 +408,7 @@
             },
             {
               "id": "medium-low",
-              "name": "medium-low (default)",
+              "name": "medium-low",
               "body": {
                 "reasoning_effort": "low",
                 "reasoning_budget_tokens": 2048

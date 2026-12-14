@@ -83,7 +83,8 @@ $dia = Join-Path $control 'serve\qwen4_dialect.py'
 $fro = Join-Path $control 'serve\frontend.py'
 $famOk = (Test-Path $fam) -and (Select-String -Path $fam -Pattern 'STRATA_CVEC_FLAGS' -Quiet)
 $srvOk = (Test-Path $srv) -and (Select-String -Path $srv -Pattern 'Qwen4: break repeated-thinking loops' -Quiet) `
-    -and (Select-String -Path $srv -Pattern 'reading the prompt: \{done\} tokens, \{rate:\.0f\} tok/s' -Quiet) `
+    -and (Select-String -Path $srv -Pattern '\[strata\] prefill: \{read_done:,\} / \{read_total:,\} new tokens' -Quiet) `
+    -and (Select-String -Path $srv -Pattern 'class Q4SDiag' -Quiet) `
     -and (Select-String -Path $srv -Pattern 'def _q4s_resume_ids' -Quiet)
 $diaOk = (Test-Path $dia) -and (Select-String -Path $dia -Pattern 'def splice_resident_why' -Quiet) `
     -and (Select-String -Path $dia -Pattern '^REASONING_WRAP_UP' -Quiet)

@@ -36,7 +36,7 @@
     Exit after the server is up and OpenCode is wired, instead of staying open on the live API log.
 
 .PARAMETER Effort
-    Thinking level: medium-low (default: template low word, 2048-token cap), off/none, low, high or max/xhigh.
+    Thinking level: none (default: thinking off - the best-working mode), low, medium-low, high or max/xhigh.
     Only the server default - a request can name its own level, and OpenCode's variants do.
 
 .PARAMETER Chunk
@@ -54,7 +54,7 @@ param(
     [switch]$Stop,
     [switch]$NoFollow,
     [ValidateSet('none', 'off', 'low', 'medium-low', 'high', 'xhigh', 'max')]
-    [string]$Effort = 'medium-low',
+    [string]$Effort = 'none',
     [int]$Chunk = 0,
     [int]$RamReserve = 8192,
     [int]$KvInit = 32768
@@ -277,7 +277,7 @@ function New-Qwen4Entry([string]$Name, [bool]$Steer) {
         modelID       = $modelId
         name          = $Name
         family        = 'qwen4'
-        body          = [pscustomobject]@{ experimental_speed_projection = $Steer; reasoning_effort = 'low'; reasoning_budget_tokens = 2048 }   # medium-low default
+        body          = [pscustomobject]@{ experimental_speed_projection = $Steer; reasoning_effort = 'none' }   # thinking off by default (no budget needed)
         compatibility = [pscustomobject]@{ reasoningField = 'reasoning_content'; maxTokensField = 'max_tokens' }
         capabilities  = [pscustomobject]@{
             tools       = $true
@@ -289,9 +289,9 @@ function New-Qwen4Entry([string]$Name, [bool]$Steer) {
         # Strata's normal Qwen4 thinking levels: off (none), low, high (default), xhigh (max).  The template
         # takes these words itself - no token budgets are imposed, so each level is the model's real effort.
         variants      = @(
-            [pscustomobject]@{ id = 'none'; name = 'no thinking'; body = [pscustomobject]@{ reasoning_effort = 'none' } }
+            [pscustomobject]@{ id = 'none'; name = 'no thinking (default)'; body = [pscustomobject]@{ reasoning_effort = 'none' } }
             [pscustomobject]@{ id = 'low';  name = 'low (1024 tok cap)'; body = [pscustomobject]@{ reasoning_effort = 'low'; reasoning_budget_tokens = 1024 } }
-            [pscustomobject]@{ id = 'medium-low'; name = 'medium-low (default)'; body = [pscustomobject]@{ reasoning_effort = 'low'; reasoning_budget_tokens = 2048 } }
+            [pscustomobject]@{ id = 'medium-low'; name = 'medium-low'; body = [pscustomobject]@{ reasoning_effort = 'low'; reasoning_budget_tokens = 2048 } }
             [pscustomobject]@{ id = 'high'; name = 'high'; body = [pscustomobject]@{ reasoning_effort = 'high'; reasoning_budget_tokens = 4096 } }
             [pscustomobject]@{ id = 'max';  name = 'max';         body = [pscustomobject]@{ reasoning_effort = 'xhigh'; reasoning_budget_tokens = 8192 } }
         )

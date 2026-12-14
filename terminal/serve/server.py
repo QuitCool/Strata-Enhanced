@@ -611,17 +611,97 @@ def qwen4_reuse_on() -> bool:
     return os.environ.get("STRATA_QWEN4_REUSE", "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def q4s_dump(ids, held, out, why) -> None:
+class Q4SDiag:
+    """Phase 0: reuse/splice diagnostics owned by one request (carried on its per-request cancel event), never shared on the engine.
+    The old engine-wide `q4s_why` slot was overwritten when requests were prepared on different threads while the engine ran one at a time."""
+    __slots__ = ("request_id", "prepared_at", "original_tokens", "prompt_tokens", "effective_tokens", "held_tokens",
+                 "splice", "why", "turns", "reused", "read", "made", "executed")
+
+    def __init__(self, request_id: str = "") -> None:
+        self.request_id = request_id or ""
+        self.prepared_at = time.time()
+        self.original_tokens = 0
+        self.prompt_tokens = 0        # the prompt as rendered by the client, before splicing (`original_tokens` keeps that figure)
+        self.effective_tokens = 0     # the prompt actually sent to the engine after splicing (plus any forced opening)
+        self.held_tokens = 0          # the completed resident stream the splice decision was checked against
+        self.splice = "unknown"       # applied | not_needed | skipped | refused | not_applicable | unknown
+        self.why = ""
+        self.turns = 0
+        self.reused = None
+        self.read = None
+        self.made = None
+        self.executed = False
+
+    def record(self, original: int, effective: int, held: int, splice: str, why: str) -> None:
+        self.original_tokens = original
+        self.prompt_tokens = original
+        self.effective_tokens = effective
+        self.held_tokens = held
+        self.splice = splice
+        self.why = why or ""
+        m = re.search(r"(\d+) reply turn", self.why)
+        self.turns = int(m.group(1)) if m else 0
+
+    def summary(self) -> str:
+        s = f"request={self.request_id or '?'} splice={self.splice}"
+        if self.turns:
+            s += f" turns={self.turns}"
+        if self.original_tokens:
+            s += f" prompt={self.original_tokens}->{self.effective_tokens}"
+        if self.held_tokens:
+            s += f" held={self.held_tokens}"
+        if self.why:
+            s += f" reason={self.why}"
+        return s
+
+
+def q4s_diag(cancel=None, create: bool = False) -> Q4SDiag | None:
+    """The request's own Q4SDiag (an attribute of its per-request cancel Event).  None when the call path gave no cancel event."""
+    if cancel is None:
+        return None
+    d = getattr(cancel, "_strata_q4s_diag", None)
+    if d is None and create:
+        rid = str(getattr(cancel, "_strata_request_id", "") or "") or uuid.uuid4().hex[:12]
+        d = Q4SDiag(rid)
+        try:
+            setattr(cancel, "_strata_q4s_diag", d)
+            if not getattr(cancel, "_strata_request_id", None):
+                setattr(cancel, "_strata_request_id", rid)   # the request's run() reuses this id for status/log correlation
+        except Exception:                                   # noqa: BLE001 - an object that takes no attributes: no diagnostics
+            return None
+    return d
+
+
+def q4s_dump(ids, held, out, why, cancel=None) -> None:
     """STRATA_Q4S_DUMP=<folder> (diagnosis only, off when unset): one JSON file per Qwen4 request on strata-q4-lite with the prompt as rendered, what the engine
-    held, the prompt sent and the reason (Service._q4s_resume_ids), to find where a client's history parts from the engine's."""
+    held, the prompt sent and the reason (Service._q4s_resume_ids), to find where a client's history parts from the engine's.  Keeps the newest
+    STRATA_Q4S_DUMP_KEEP files (default 12) so a reproduction run cannot fill the disk."""
     folder = os.environ.get("STRATA_Q4S_DUMP")
     if not folder:
         return
     try:
         os.makedirs(folder, exist_ok=True)
-        name = os.path.join(folder, f"q4s-{time.strftime('%Y%m%d-%H%M%S')}-{time.monotonic_ns() % 10**9:09d}.json")
+        d = q4s_diag(cancel)
+        rid = (d.request_id if d and d.request_id else str(getattr(cancel, "_strata_request_id", "") or "") if cancel is not None else "") or "no-req"
+        name = os.path.join(folder, f"q4s-{time.strftime('%Y%m%d-%H%M%S')}-{time.monotonic_ns() % 10**9:09d}-{rid}.json")
+        held_ids = list(held[1]) if held and len(held) > 1 and held[1] is not None else None
+        payload = {"request_id": rid, "time": time.strftime("%Y-%m-%d %H:%M:%S"), "why": why,
+                   "splice": (d.splice if d is not None else "unknown"), "turns": (d.turns if d is not None else 0),
+                   "prompt_tokens": len(ids), "effective_tokens": len(out),
+                   "held_tokens": len(held_ids) if held_ids is not None else 0,
+                   "ids": list(ids), "held": held_ids, "out": list(out)}
         with open(name, "w", encoding="utf-8") as f:
-            json.dump({"why": why, "ids": list(ids), "held": list(held[1]) if held and held[1] is not None else None, "out": list(out)}, f)
+            json.dump(payload, f)
+        keep = int(os.environ.get("STRATA_Q4S_DUMP_KEEP", "12") or 12)
+        if keep > 0:
+            files = sorted((os.path.join(folder, n) for n in os.listdir(folder)
+                            if n.startswith("q4s-") and n.endswith(".json") and n != os.path.basename(name)),
+                           key=os.path.getmtime)
+            for old in files[:max(0, len(files) - (keep - 1))]:
+                try:
+                    os.remove(old)
+                except OSError:
+                    pass
     except (OSError, TypeError, ValueError):
         pass
 
@@ -888,9 +968,7 @@ class StrataEngine:
     _last_done = _RequestOwned()
     _ctl_erred = _RequestOwned(False)
     _ctl_held = _RequestOwned(False)     # this thread already holds the control lines (Service.vram takes them itself)
-    # strata-q4-lite: (prompt length, reason) decided for the request on its way (Service._q4s_resume_ids, _q4s_note), for the `qwen4 reuse:` line (_q4s_log);
-    # with batch slots several requests are on their way at once, each on its own thread (a request is prepared and read there)
-    q4s_why = _RequestOwned()
+    # strata-q4-lite reuse diagnostics are request-local (Q4SDiag on the request's cancel event; Service._q4s_resume_ids, _q4s_note, StrataEngine._q4s_log)
     CONTROL_WAIT_S = 300.0               # how long vram() / session_file() wait for the control lines of a batch engine
     DRAIN_TIMEOUT_S = 300.0              # how long an interrupted request waits, with no line from its engine, for DONE / BADM
     QUARANTINE_S = 600.0                 # ... and how long a slot or the control lines stay held after that with no line
@@ -958,7 +1036,14 @@ class StrataEngine:
         self.progress_ms = 0             # PP's own milliseconds since the prompt started (its third field)
         self.reused = 0                  # RESUME: prompt tokens not read again (a client takes them out of the work)
         self.q4s_resident = None         # strata-q4-lite: (process, the last request's prompt + the tokens it made) - what the engine holds for the next one (Service._q4s_resume_ids)
-        self.q4s_why = None              # ... and what the server decided for the request on its way (the engine log's "qwen4 reuse:" line, _q4s_log)
+        # Phase 0 cache aid: recently completed streams (same process), so a request prepared right after an interleaved background
+        # request can still reconcile its history against its own conversation and match an engine prompt-end checkpoint.
+        try:
+            _n = max(1, min(8, int(os.environ.get("STRATA_Q4S_RECENT_STREAMS", "4") or 4)))
+        except ValueError:
+            _n = 4
+        self.q4s_recent = collections.deque(maxlen=_n)
+        # (reuse/splice diagnostics live on each request's Q4SDiag, see q4s_diag)
 
 
         self.silent_note = None
@@ -2859,7 +2944,7 @@ class StrataEngine:
             if reused0 is not None and isinstance(self.last, dict):
                 self.last = {**self.last, "reused": reused0}
             if getattr(self, "q4s_engine", False) is True and qwen4_reuse_on() and not embeddings and q4s_reused is not None:
-                self._q4s_log(len(ids), len(out), reused=q4s_reused)   # (as generate() writes it: one line per request)
+                self._q4s_log(len(ids), len(out), reused=q4s_reused, cancel=cancel)   # (as generate() writes it: one line per request)
             if carry and isinstance(self.last, dict):
                 self.last = add_carry(carry, self.last)
             earlier_reads = yielded_legs[:-1] if ended_on_yield else yielded_legs
@@ -3078,11 +3163,13 @@ class StrataEngine:
         line = f"{head} {','.join(str(int(t)) for t in ids)}\n"   # (a bad id stays the request's own ValueError)
         # strata-q4-lite keeps this prompt and the tokens it makes for the next request (q4_serve.hpp: prefix reuse); an ERR or a non-finite end leaves nothing known
         held = list(ids) if getattr(self, "q4s_engine", False) is True and qwen4_reuse_on() and not embeddings and not prefill_only else None
-        self.q4s_resident = (proc0, held) if held is not None else None
+        # Phase 0: q4s_resident is published only when this pass finishes (DONE) - the committed stream is what the engine holds for the next request.
+        # Setting it here (as an in-flight prompt) made concurrent prepare() calls splice against a request still reading, not the last finished stream.
         try:
             self.proc.stdin.write(line)
             self.proc.stdin.flush()
         except (OSError, ValueError, AttributeError, EngineDied):   # the pipe is gone: the engine died (not the client)
+            self.q4s_resident = None
             if getattr(self, "closing", False):         # #6055: or close() closed it (a write then raises ValueError)
                 raise EngineClosing("this instance is draining; retry against the next instance") from None
             raise self._engine_died(proc0) from None
@@ -3177,7 +3264,9 @@ class StrataEngine:
                     self._parse_done(line)
                     done = True
                     if held is not None:
-                        self._q4s_log(len(ids), len(held) - len(ids))
+                        self.q4s_resident = (proc0, held)   # (committed stream: now what the engine holds for the next request)
+                        self.q4s_recent.append((proc0, held))
+                        self._q4s_log(len(ids), len(held) - len(ids), cancel=cancel)
                     if self.last.get("finish") == "nonfinite":   # #879
                         self.q4s_resident = None
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
@@ -3229,24 +3318,34 @@ class StrataEngine:
                     if line.startswith("DONE"):
                         self._parse_done(line)
                         if held is not None:
-                            self._q4s_log(len(ids), len(held) - len(ids))
+                            self.q4s_resident = (proc0, held)
+                            self.q4s_recent.append((proc0, held))
+                            self._q4s_log(len(ids), len(held) - len(ids), cancel=cancel)
                         break
                     if not self.can_stop:
                         heard = time.monotonic()
 
-    def _q4s_log(self, n_prompt: int, made: int, reused: int | None = None) -> None:
+    def _q4s_log(self, n_prompt: int, made: int, reused: int | None = None, cancel=None) -> None:
         """strata-q4-lite: one line per request in the engine's log - how much of the prompt the engine resumed (its RESUME) and why the server's prompt does or does
-        not continue what the engine held (Service._q4s_resume_ids).  Other engines never get here."""
-        why, self.q4s_why = getattr(self, "q4s_why", None), None
-        # (the prompt length it was decided for, the reason): only for this request's prompt (a forced call's opening may follow it), never another request's
-        why = why[1] if isinstance(why, tuple) and len(why) == 2 and why[0] <= n_prompt <= why[0] + 64 else None
+        not continue what the engine held (Service._q4s_resume_ids).  The splice decision is read from the request's own Q4SDiag (carried on its
+        cancel event), never from a shared engine field, so concurrent preparations cannot overwrite each other's reason.  Other engines never get here."""
         log = getattr(self, "log", None)
         if log is None or not hasattr(log, "write"):
             return
         n_reused = int((self.reused if reused is None else reused) or 0)   # (`reused`: the batch path's own figure, from its DONE - self.reused is the engine's last RESUME)
+        d = q4s_diag(cancel)
+        if d is not None:
+            d.executed = True
+            d.request_id = str(getattr(cancel, "_strata_request_id", "") or d.request_id or "")
+            d.reused = n_reused
+            d.read = n_prompt - n_reused
+            d.made = made
+            detail = d.summary()
+        else:
+            detail = "splice=unknown reason=no request-local diagnostics (the call path has no cancel event)"
         try:
             log.write(f"[strata] {time.strftime('%H:%M:%S')} qwen4 reuse: {n_reused} of {n_prompt} prompt tokens resumed, "
-                      f"{n_prompt - n_reused} read, {made} made; {why or 'no reason recorded for this prompt (a call path that sets none)'}\n")
+                      f"{n_prompt - n_reused} read, {made} made; {detail}\n")
             log.flush()
         except (OSError, ValueError):
             pass
@@ -6218,31 +6317,56 @@ class Service:
         if self.prompts is not None:
             self.prompts.forget(ids)
 
-    def _q4s_resume_ids(self, ids, kwargs, note=True, tools=None):
+    def _q4s_resume_ids(self, ids, kwargs, note=True, tools=None, cancel=None):
         """Qwen4 on strata-q4-lite: the prompt with the engine's own reply turns put back where the client sent them without their reasoning
         (qwen4_dialect.splice_resident), so it extends what the engine holds and the conversation is not read again from its first token.  Every
         other model, engine, a client that asks for preserve_thinking false, or a prompt that does not continue the engine's: `ids` unchanged.
         `note` False (a token count): no log line, nothing printed.  `tools`: the request's (as its reply is read), so that a turn whose text differs but
-        whose tool calls are the same is put back too (qwen4_dialect.calls_differ); None: by its text only."""
+        whose tool calls are the same is put back too (qwen4_dialect.calls_differ); None: by its text only.
+        Phase 0: the outcome (applied | not_needed | skipped | refused) and its reason are logged for every request and kept on the request's own
+        Q4SDiag (`cancel._strata_q4s_diag`), never on a shared engine field."""
         eng = self.engine
         if getattr(self, "family", None) != "qwen4" or getattr(eng, "q4s_engine", False) is not True or not qwen4_reuse_on():
             return ids
+        held = getattr(eng, "q4s_resident", None)
+        held_len = len(held[1]) if held and len(held) > 1 and held[1] is not None else 0
         out, why = self._q4s_splice(ids, kwargs, eng, tools)
         if not note:
             return out
-        eng.q4s_why = (len(out), why)    # StrataEngine.generate writes it with the engine's own RESUME count: the log line (_q4s_log)
-        q4s_dump(ids, getattr(eng, "q4s_resident", None), out, why)
-        if out is not ids:
-            print(f"[strata] Qwen4: the client's history continues what the engine holds once its reply turns keep their reasoning "
-                  f"({len(ids)} -> {len(out)} prompt tokens)", flush=True)
+        d = q4s_diag(cancel, create=True)
+        if d is not None:
+            d.request_id = str(getattr(cancel, "_strata_request_id", "") or d.request_id or "")
+        why = why or ""
+        if out is not ids or out != ids:
+            status = "applied"
+        elif "extends what is held" in why:
+            status = "not_needed"
+        elif why == "nothing held" or "the engine started again" in why:
+            status = "skipped"
+        else:
+            status = "refused"
+        if d is not None:
+            d.record(len(ids), len(out), held_len, status, why)
+        q4s_dump(ids, held, out, why, cancel=cancel)
+        rid = (d.request_id if d and d.request_id else "?")
+        extra = (f"->{len(out)}" if len(out) != len(ids) else "") + (f" held={held_len}" if held_len else "") \
+                + (f" turns={d.turns}" if d is not None and d.turns else "")
+        print(f"[strata] qwen4 splice: request={rid} {status} prompt={len(ids)}{extra}: {why}", flush=True)
         return out
 
-    def _q4s_note(self, prompt, why):
+    def _q4s_note(self, prompt, why, cancel=None):
         """strata-q4-lite: the reason the engine log's `qwen4 reuse:` line gives for a prompt the reuse check never sees (a pass the server
-        starts itself, a request with pictures). Without one the line says no reason was recorded (StrataEngine._q4s_log). Other engines: nothing."""
+        starts itself, a request with pictures). Other engines: nothing."""
         eng = self.engine
         if getattr(eng, "q4s_engine", False) is True:
-            eng.q4s_why = (len(prompt), why)
+            d = q4s_diag(cancel, create=True)
+            held = getattr(eng, "q4s_resident", None)
+            held_len = len(held[1]) if held and len(held) > 1 and held[1] is not None else 0
+            if d is not None:
+                d.request_id = str(getattr(cancel, "_strata_request_id", "") or d.request_id or "")
+                d.record(len(prompt), len(prompt), held_len, "not_applicable", why)
+            print(f"[strata] qwen4 splice: request={(d.request_id if d and d.request_id else '?')} not_applicable "
+                  f"prompt={len(prompt)} held={held_len}: {why}", flush=True)
 
     def _q4s_overrun(self, prompt, seg):
         """strata-q4-lite: the tokens the engine made after the STOP that cut a thinking at its budget or pass limit (StrataEngine.generate appends them to
@@ -6277,9 +6401,19 @@ class Service:
                 return ids, "nothing held in any batch slot"
         else:
             held = getattr(eng, "q4s_resident", None)
-            if not held or held[0] is None or held[0] is not getattr(eng, "proc", None):
+            cur_proc = getattr(eng, "proc", None)
+            streams = []
+            if held and held[0] is not None and held[0] is cur_proc and held[1] is not None:
+                streams.append((None, held[1]))
+            for k, rec in enumerate(reversed(list(getattr(eng, "q4s_recent", None) or ()))):
+                if not rec or len(rec) != 2:
+                    continue
+                p, s = rec
+                if p is not cur_proc or s is None or (held and s is held[1]):
+                    continue
+                streams.append((f"recent {k + 1}", s))
+            if not streams:
                 return ids, "nothing held" if not held else "the engine started again"
-            streams = [(None, held[1])]
         if (kwargs or {}).get("preserve_thinking") is False:
             return ids, "the client asks for preserve_thinking false"
         marks = getattr(self, "_q4s_marks", None)
@@ -6308,7 +6442,7 @@ class Service:
                 best = (taken, key[1], b, out, why)
         _, _, b, out, why = best
         if b is not None:
-            why = f"slot {b}: {why}"
+            why = (f"slot {b}: {why}" if isinstance(b, int) else f"{b}: {why}")
         if out == src:
             return ids, why
         ctx = int(getattr(eng, "max_context", 0) or 0)
@@ -6345,9 +6479,9 @@ class Service:
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if getattr(self, "family", None) == "qwen4" and not images_of(messages):
-            ids = self._q4s_resume_ids(ids, kwargs, tools=with_history_tools(tools, req))
+            ids = self._q4s_resume_ids(ids, kwargs, tools=with_history_tools(tools, req), cancel=cancel)
         elif getattr(self, "family", None) == "qwen4":
-            self._q4s_note(ids, "a request with pictures: no reuse check (the engine reads it from the start)")
+            self._q4s_note(ids, "a request with pictures: no reuse check (the engine reads it from the start)", cancel=cancel)
         if getattr(self, "family", None) == "qwen4" and getattr(self, "_last_stream", None):
             prev = self._last_stream
             n, c = min(len(prev), len(ids)), 0
@@ -6700,12 +6834,20 @@ class Service:
         el = now - s.get("started", now)
         if s.get("first_token") is None:
             pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused prefix counts
-            done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{s.get('prompt_tokens', 0):,}"   # as read (#29)
             reused = int(getattr(self.engine, "reused", 0) or 0)
+            total = int((pr[1] if pr and pr[1] else s.get("prompt_tokens", 0)) or 0)
             ms = float(getattr(self.engine, "progress_ms", 0) or 0)
-            read_n = max(0, (pr[0] if pr and pr[1] else int(s.get("prompt_tokens", 0) or 0)) - reused)
-            rate = read_n / (ms / 1000.0) if ms > 0 else (read_n / el if el > 0 else 0.0)
-            print(f"[strata] reading the prompt: {done} tokens, {rate:.0f} tok/s, {el:.0f} s so far", flush=True)
+            pct = (100.0 * reused / total) if total else 0.0
+            if pr and pr[1]:
+                # Phase 0: report the NEW tokens actually being read and the reused prefix separately (no more "70,037 of 80,481" looking like a full read)
+                read_done = max(0, int(pr[0]) - reused)
+                read_total = max(0, total - reused)
+                rate = read_done / (ms / 1000.0) if ms > 0 else (read_done / el if el > 0 else 0.0)
+                eta = (read_total - read_done) / rate if rate > 0 else 0.0
+                print(f"[strata] prefill: {read_done:,} / {read_total:,} new tokens (reused {reused:,} of {total:,} = {pct:.1f}%), "
+                      f"{rate:.0f} tok/s, ETA {eta:.0f} s, {el:.0f} s so far", flush=True)
+            else:
+                print(f"[strata] prefill: starting ({total:,} prompt tokens, reused {reused:,} = {pct:.1f}%), {el:.0f} s so far", flush=True)
         else:
             rate = s["generated"] / max(RATE_MIN_SPAN_S, now - s["first_token"])
             # #984: while a thinking budget applies, the thinking line shows it, not the request's max_tokens
@@ -6899,7 +7041,7 @@ class Service:
         par = bool(getattr(self.engine, "batch", 0))
         st = {} if par else self.status
         rate = collections.deque(maxlen=32) if par else self.rate
-        request_id = uuid.uuid4().hex[:12]
+        request_id = getattr(cancel, "_strata_request_id", None) or uuid.uuid4().hex[:12]
         setattr(cancel, "_strata_request_id", request_id)
         deadline = time.monotonic() + self.queue_timeout_s if self.queue_timeout_s is not None else None
         if deadline is not None:
@@ -7224,7 +7366,7 @@ class Service:
                                     for ev in evs:
                                         yield "event", ev
                                 prompt = prompt + seg + extra
-                                self._q4s_note(prompt, "the server's own pass: the answer opened after the reply ended in its thinking")
+                                self._q4s_note(prompt, "the server's own pass: the answer opened after the reply ended in its thinking", cancel=cancel)
                                 finish = "length"
                                 continue
                         if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
@@ -7247,7 +7389,7 @@ class Service:
                                     for ev in evs:
                                         yield "event", ev
                                 prompt = prompt + seg + extra
-                                self._q4s_note(prompt, "the server's own pass: the thinking closed after the reply stopped inside it")
+                                self._q4s_note(prompt, "the server's own pass: the thinking closed after the reply stopped inside it", cancel=cancel)
                                 finish = "length"
                                 continue
                         if (held and not (wrap or opens) and not cancel.is_set() and finish != "stop" and not repeated
@@ -7302,7 +7444,7 @@ class Service:
                                           flush=True)
                                     max_new -= len(extra)       # the note is prompt: the reply keeps inside the context
                                     prompt = prompt + seg + extra
-                                    self._q4s_note(prompt, "the server's own pass: the reply's end written again after tool-call markup that was no call")
+                                    self._q4s_note(prompt, "the server's own pass: the reply's end written again after tool-call markup that was no call", cancel=cancel)
                                     parser = self.parser_cls(thinking=False, tools=with_history_tools(tools, sampling),
                                                              stream_tools=True, recover=self.tool_call_recovery,
                                                              declared_only=declared_only,
@@ -7382,7 +7524,7 @@ class Service:
                         self._q4s_note(prompt, (f"the thinking was cut by its limit: the {len(over)} token(s) the engine made after the STOP "
                                                 "stay before the wrap-up, so it continues") if over else
                                        "the server's own pass: the answer after the thinking was cut by its limit" if wrap else
-                                       "the server's own pass: the forced tool call opened after the thinking")
+                                       "the server's own pass: the forced tool call opened after the thinking", cancel=cancel)
                     if cancel.is_set():
                         finish = "cancel"
                     elif looped:
