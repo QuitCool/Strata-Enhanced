@@ -232,6 +232,38 @@ function Set-UserArgsOn($path, $addTokens) {
     $cfg | ConvertTo-Json -Depth 32 | Set-Content -LiteralPath $path -Encoding UTF8
 }
 
+function Get-CvecDirectAnswerProfile([double]$Value) {
+    $doseText = $Value.ToString('0.0###', [System.Globalization.CultureInfo]::InvariantCulture)
+    if ($Value -ge 0.75) {
+        return "With control-vector Alpha $doseText, lead with the answer and give the complete requested technical details. Keep preamble concise."
+    }
+    return "With control-vector Alpha $doseText, answer directly and clearly, starting with the result and including practical details."
+}
+
+function Write-CvecAgentPrompt([double]$Value, [switch]$Stock) {
+    $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
+    $template = Join-Path $repoRoot 'config\opencode\agents\uncensored.md'
+    $agentText = Get-Content -LiteralPath $template -Raw
+    if (-not $Stock) {
+        $doseText = $Value.ToString('0.0###', [System.Globalization.CultureInfo]::InvariantCulture)
+        $profile = Get-CvecDirectAnswerProfile $Value
+        $agentText = $agentText.TrimEnd() + "`r`n`r`nDirect-answer profile (control-vector Alpha $doseText):`r`n$profile`r`n"
+    }
+    $agentDir = Join-Path $env:USERPROFILE '.config\opencode\agents'
+    if (-not (Test-Path -LiteralPath $agentDir)) { New-Item -ItemType Directory -Force -Path $agentDir | Out-Null }
+    $agentPath = Join-Path $agentDir 'uncensored.md'
+    if ((Test-Path -LiteralPath $agentPath) -and (Get-Content -LiteralPath $agentPath -Raw) -ceq $agentText) {
+        Ok ('agent prompt already matches Alpha ' + $Value)
+        return
+    }
+    if (Test-Path -LiteralPath $agentPath) {
+        $backup = $agentPath + '.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
+        Copy-Item -LiteralPath $agentPath -Destination $backup -Force
+    }
+    [System.IO.File]::WriteAllText($agentPath, $agentText, (New-Object System.Text.UTF8Encoding($false)))
+    Ok ('agent prompt updated: ' + $agentPath)
+}
+
 # the model's own run config AND every launch config for this model: a launch keeps its own copy of the
 # options and hands that to the engine, so patching only one of them changes nothing
 $targets = @()
@@ -250,6 +282,7 @@ foreach ($t in $targets) {
     Set-UserArgsOn $t $newUser
     Ok ('written: ' + $t)
 }
+Write-CvecAgentPrompt -Value $Alpha -Stock:$Off
 
 Write-Host ''
 Say '  Next:'

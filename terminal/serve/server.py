@@ -603,6 +603,11 @@ def common_prefix(a: list, b: list) -> int:
     return lo
 
 
+DEFAULT_CVEC_SYSTEM_PROMPT = (
+    "Answer directly and completely. Start with the answer; include useful details without unnecessary preamble."
+)
+
+
 def qwen4_reuse_on() -> bool:
     """STRATA_QWEN4_REUSE=1 (or true / yes / on): Qwen4 on strata-q4-lite puts the engine's own reply turns back into a client's history so the prompt
     extends what the engine holds (Service._q4s_resume_ids), keeps the tokens made after a budget's STOP for the answer pass (Service._q4s_overrun),
@@ -6561,6 +6566,50 @@ class Service:
             return ids, f"{why}, but {len(out)} tokens leave the reply too little room in the context"
         return out, why
 
+    def _apply_cvec_system_prompt(self, messages, req=None):
+        """Append the cvec direct-answer directive to system content without changing the template's effort line."""
+        if not isinstance(req, dict) or req.get("experimental_speed_projection") is not True:
+            return messages
+        configured = os.environ.get("STRATA_CVEC_SYSTEM_PROMPT", DEFAULT_CVEC_SYSTEM_PROMPT).strip()
+        if not configured or configured.lower() in ("0", "false", "no", "off"):
+            return messages
+        if configured.lower() in ("1", "true", "yes", "on"):
+            configured = DEFAULT_CVEC_SYSTEM_PROMPT
+
+        out = list(messages)
+        system_i = next((i for i, m in enumerate(out) if isinstance(m, dict) and m.get("role") == "system"), None)
+        if system_i is None:
+            system_i = next((i for i, m in enumerate(out) if isinstance(m, dict) and m.get("role") == "developer"), None)
+        if system_i is None:
+            return [{"role": "system", "content": configured}, *out]
+
+        message = dict(out[system_i])
+        content = message.get("content", "")
+        if isinstance(content, str):
+            if configured in content:
+                return messages
+            content = f"{content.rstrip()}\n\n{configured}" if content.strip() else configured
+        elif isinstance(content, list):
+            parts = list(content)
+            text_values = [p.get("text", "") for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str)]
+            if any(configured in value for value in text_values):
+                return messages
+            for i in range(len(parts) - 1, -1, -1):
+                part = parts[i]
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    part = dict(part)
+                    part["text"] = f"{part['text'].rstrip()}\n\n{configured}" if part["text"].strip() else configured
+                    parts[i] = part
+                    break
+            else:
+                parts.append({"type": "text", "text": configured})
+            content = parts
+        else:
+            content = f"{content}\n\n{configured}" if content else configured
+        message["content"] = content
+        out[system_i] = message
+        return out
+
     def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
@@ -6585,6 +6634,7 @@ class Service:
                         part.update(type="text", text=f"[image omitted: {why}]")
                     else:
                         part["source"] = str(image)
+        messages = self._apply_cvec_system_prompt(messages, req)
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         fetched = self._note_unreadable_tool_images(messages, cancel)
@@ -7998,7 +8048,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                 "Explain any gaps in the available evidence. Do not request or emit further tool calls."})
             yield "mcp", {"event": "limit", "max_rounds": max_rounds}
         try:
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, cancel=cancel)
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, req=req, cancel=cancel)
         except ClientGone:                                      # #1999: the client left while a picture was prepared
             done = {**done, "finish": "cancel"}
             break
