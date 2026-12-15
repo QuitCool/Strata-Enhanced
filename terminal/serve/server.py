@@ -611,11 +611,21 @@ def qwen4_reuse_on() -> bool:
     return os.environ.get("STRATA_QWEN4_REUSE", "").strip().lower() in ("1", "true", "yes", "on")
 
 
+REASONING_PIN_MIN_HELD = 4096
+
+
+def reasoning_pin_on() -> bool:
+    """STRATA_REASONING_PIN (default 1): pin Qwen4's first-line reasoning effort to the held resident stream's level
+    when the prompt otherwise extends a large held stream, preserving the prompt cache across mid-session level changes.
+    Set STRATA_REASONING_PIN=0 (or false / no / off) to disable."""
+    return os.environ.get("STRATA_REASONING_PIN", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
 class Q4SDiag:
     """Phase 0: reuse/splice diagnostics owned by one request (carried on its per-request cancel event), never shared on the engine.
     The old engine-wide `q4s_why` slot was overwritten when requests were prepared on different threads while the engine ran one at a time."""
     __slots__ = ("request_id", "prepared_at", "original_tokens", "prompt_tokens", "effective_tokens", "held_tokens",
-                 "splice", "why", "turns", "reused", "read", "made", "executed")
+                 "splice", "why", "turns", "reused", "read", "made", "executed", "pin")
 
     def __init__(self, request_id: str = "") -> None:
         self.request_id = request_id or ""
@@ -631,6 +641,7 @@ class Q4SDiag:
         self.read = None
         self.made = None
         self.executed = False
+        self.pin = None
 
     def record(self, original: int, effective: int, held: int, splice: str, why: str) -> None:
         self.original_tokens = original
@@ -1033,6 +1044,8 @@ class StrataEngine:
         self.terminal_stage_sample: dict | None = None
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
+        self.progress_by_total: dict[int, tuple[int, int, float, int | None]] = {}  # total -> (done, total, ms, start) for interleaved batch PP lines
+        self.slot_progress: dict[int, tuple[int, int, float, int | None]] = {}      # slot -> (done, total, ms, start)
         self.progress_ms = 0             # PP's own milliseconds since the prompt started (its third field)
         self.reused = 0                  # RESUME: prompt tokens not read again (a client takes them out of the work)
         self.q4s_resident = None         # strata-q4-lite: (process, the last request's prompt + the tokens it made) - what the engine holds for the next one (Service._q4s_resume_ids)
@@ -1953,9 +1966,24 @@ class StrataEngine:
             elif line.startswith("PP "):
                 f = line.split()
                 if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
-                    self.progress = (int(f[1]), int(f[2]))
-                    self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
-                    self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+                    done_i, tot_i = int(f[1]), int(f[2])
+                    ms_f = float(f[3]) if len(f) >= 4 else 0.0
+                    tps_f = float(f[4]) if len(f) >= 5 else None
+                    slot_k, start_k = None, None
+                    for tok in f[5:]:
+                        if tok.startswith("slot=") and tok[5:].isdigit():
+                            slot_k = int(tok[5:])
+                        elif tok.startswith("start=") and tok[6:].isdigit():
+                            start_k = int(tok[6:])
+                    self.progress = (done_i, tot_i)
+                    self.progress_ms = ms_f
+                    self.prefill_tok_s_mean = tps_f
+                    if start_k is not None:
+                        self.reused = start_k
+                    if hasattr(self, "progress_by_total"):
+                        self.progress_by_total[tot_i] = (done_i, tot_i, ms_f, start_k)
+                    if slot_k is not None and hasattr(self, "slot_progress"):
+                        self.slot_progress[slot_k] = (done_i, tot_i, ms_f, start_k)
                 if not stopped and cancel.is_set():
                     # #879: a Stop during the prompt read went out only after the first token (or after 10 s of
                     # silence, which a stream of PP lines never allows): the engine read the whole prompt first
@@ -2407,6 +2435,32 @@ class StrataEngine:
             return any(not self.slot_busy[b] and self._slot_prefix(b, prompt, agreed) >= self.SLOT_PREFIX_MIN
                        for b in range(self.batch))
 
+    def _q4s_route(self, prompt: list[int]) -> int:
+        """strata-q4-lite with several slots, nothing else running: decide whether this prompt runs on the solo path
+        (0: GEN on slot 0 with MTP) or in a batch slot (BGEN <slot>).
+        - If a free non-zero slot holds a matching prefix (>= 32 tokens) longer than slot 0's match, route to that slot
+          so its cached conversation (e.g. an 86k-token chat in slot 1) is reused instead of being wiped by solo GEN on slot 0.
+        - If a short side request (< SIDE_REQUEST_MIN) matches nothing while slot 0 holds a long conversation (>= SIDE_REQUEST_MIN),
+          route the side request to a free non-zero slot so slot 0's chat stays intact.
+        - Otherwise return 0 (solo path on slot 0)."""
+        with self.slot_cv:
+            free = [b for b in range(self.batch) if not self.slot_busy[b]]
+            if not free:
+                return 0
+            agreed = {}
+            best = max(free, key=lambda b: self._slot_prefix(b, prompt, agreed))
+            best_pfx = self._slot_prefix(best, prompt, agreed)
+            if best_pfx >= 32:
+                return best
+            if (not self.slot_busy[0] and len(self.slot_held[0]) >= self.SIDE_REQUEST_MIN
+                    and len(prompt) < self.SIDE_REQUEST_MIN):
+                others = [b for b in free if b != 0]
+                if others:
+                    return min(others, key=lambda b: (bool(self.slot_held[b]),
+                                                      len(self.slot_held[b]) >= self.SIDE_REQUEST_MIN,
+                                                      self.slot_used[b]))
+            return 0
+
     INKLING_ROUTE_MIN = 32       # a held prefix shorter than this does not decide the slot
 
     @staticmethod
@@ -2563,6 +2617,8 @@ class StrataEngine:
                     continue                            # with the control lines again: is it still the only one?
                 if getattr(self, "inkling_engine", False) and self.batch > 1:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
+                elif getattr(self, "q4s_engine", False) is True and self.batch > 1 and qwen4_reuse_on():
+                    solo = pictures or (alone and left > 1 and not embeddings and self._q4s_route(prompt) == 0)
                 else:
                     solo = pictures or (alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt)))
                 if solo:
@@ -6244,6 +6300,15 @@ class Service:
         tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
         return history + tail + full[len(mine):]
 
+    def _tokenize_rendered(self, prompt: str, changed: bool, store: bool = True) -> list[int]:
+        plain = ()
+        if changed:
+            prompt, plain = unmark_think_literals(prompt, self.literals)
+        if self.prompts is not None:            # #567: only what follows the last special shared with a recent prompt
+            return self.prompts.encode(prompt, plain, store)
+        return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
+            self.tok.encode(prompt, parse_special=True)
+
     def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
         message's text is encoded as the text it is, not as the model's reasoning markers (the template's own are).
@@ -6252,13 +6317,7 @@ class Service:
         prompts without adding or replacing one."""
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
-        plain = ()
-        if changed:
-            prompt, plain = unmark_think_literals(prompt, self.literals)
-        if self.prompts is not None:            # #567: only what follows the last special shared with a recent prompt
-            return self.prompts.encode(prompt, plain, store)
-        return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
-            self.tok.encode(prompt, parse_special=True)
+        return self._tokenize_rendered(prompt, changed, store=store)
 
     @contextlib.contextmanager
     def _turn(self, cancel=None):
@@ -6351,7 +6410,8 @@ class Service:
         rid = (d.request_id if d and d.request_id else "?")
         extra = (f"->{len(out)}" if len(out) != len(ids) else "") + (f" held={held_len}" if held_len else "") \
                 + (f" turns={d.turns}" if d is not None and d.turns else "")
-        print(f"[strata] qwen4 splice: request={rid} {status} prompt={len(ids)}{extra}: {why}", flush=True)
+        pinned_flag = bool(d.pin.pinned) if (d is not None and getattr(d, "pin", None) is not None) else False
+        print(f"[strata] qwen4 splice: request={rid} {status} pinned={pinned_flag} prompt={len(ids)}{extra}: {why}", flush=True)
         return out
 
     def _q4s_note(self, prompt, why, cancel=None):
@@ -6389,31 +6449,82 @@ class Service:
     #: a prompt that agrees with what the engine holds up to this many tokens before its own end, and is shorter than it, is the same request sent again
     Q4S_RETRY_SLACK = 16
 
+    def _q4s_held_streams(self, eng):
+        """-> (streams, empty_why): live resident streams held by `eng` for Qwen4 prefix reuse."""
+        if getattr(eng, "batch", 0):
+            streams = eng._slot_streams() if hasattr(eng, "_slot_streams") else []
+            return streams, "nothing held in any batch slot"
+        held = getattr(eng, "q4s_resident", None)
+        cur_proc = getattr(eng, "proc", None)
+        streams = []
+        if held and held[0] is not None and held[0] is cur_proc and held[1] is not None:
+            streams.append((None, held[1]))
+        for k, rec in enumerate(reversed(list(getattr(eng, "q4s_recent", None) or ()))):
+            if not rec or len(rec) != 2:
+                continue
+            p, s = rec
+            if p is not cur_proc or s is None or (held and s is held[1]):
+                continue
+            streams.append((f"recent {k + 1}", s))
+        return streams, ("nothing held" if not held else "the engine started again")
+
+    def _q4s_pin_prompt(self, prompt: str, changed: bool, kwargs, tools=None, cancel=None,
+                        min_held: int = REASONING_PIN_MIN_HELD):
+        """Pin Qwen4's first-line reasoning level to the held resident stream's level before tokenization, then verify
+        that the tokenized (and spliced) prompt actually extends a held stream.  Unverified pins are discarded."""
+        eng = self.engine
+        streams, _ = self._q4s_held_streams(eng)
+        unpin_hdr = bool(getattr(cancel, "_strata_reasoning_unpin", False))
+        enabled = reasoning_pin_on() and not unpin_hdr
+        d = q4s_diag(cancel, create=True)
+        if not streams:
+            pin = qwen4_dialect.pin_reasoning_level(prompt, None, 0, enabled=enabled, min_held=min_held)
+            if d is not None:
+                d.pin = pin
+            return self._tokenize_rendered(prompt, changed, store=True), pin
+        held_ids = list(max(streams, key=lambda x: len(x[1]))[1]) if getattr(eng, "batch", 0) else list(streams[0][1])
+        try:
+            held_header = self.tok.decode(held_ids[:32])
+        except Exception:                               # noqa: BLE001 - corrupt/non-decodable prefix: skip pin
+            held_header = ""
+        pin = qwen4_dialect.pin_reasoning_level(prompt, held_header, len(held_ids), enabled=enabled, min_held=min_held)
+        if pin.pinned:
+            cand_ids = self._tokenize_rendered(pin.text, changed, store=False)
+            cand_spliced, _ = self._q4s_splice(cand_ids, kwargs, eng, tools=tools)
+            extends = any(
+                common_prefix(cand_spliced, list(s)) >= max(0, len(s) - 1)
+                for _, s in streams if len(s) >= min_held
+            )
+            if extends:
+                ids = self._tokenize_rendered(pin.text, changed, store=True) if self.prompts is not None else cand_ids
+                if d is not None:
+                    d.pin = pin
+                print(f"[strata] reasoning pinned: requested={pin.requested} held={pin.held} "
+                      f"(kept to preserve {len(held_ids):,} cached tokens; applies on next fresh session/compaction)",
+                      flush=True)
+                return ids, pin
+            pin = qwen4_dialect.PinResult(prompt, False, pin.requested, pin.held, "NOT_EXTENDING")
+            if d is not None:
+                d.pin = pin
+            print(f"[strata] reasoning pin refused ({pin.reason}): requested={pin.requested} held={pin.held} "
+                  f"(held={len(held_ids):,} tokens; prompt does not extend held stream)", flush=True)
+            return self._tokenize_rendered(prompt, changed, store=True), pin
+        if d is not None:
+            d.pin = pin
+        if pin.reason in ("OTHER_DIFF", "SHORT_HELD", "DISABLED") and pin.held is not None and pin.requested != pin.held:
+            print(f"[strata] reasoning pin skipped ({pin.reason}): requested={pin.requested or '?'} "
+                  f"held={pin.held} (held={len(held_ids):,} tokens)", flush=True)
+        return self._tokenize_rendered(prompt, changed, store=True), pin
+
     def _q4s_splice(self, ids, kwargs, eng, tools=None):
         """-> (ids, why) for _q4s_resume_ids.  (Replicas are not looked at: a prompt put together for one engine and sent to another is only read in full there.)
 
         With batch slots ("parallel" 2 or more) every slot keeps its own conversation (q4_serve_batch.hpp) and StrataEngine.generate_batched records what each
         holds (_slot_streams; q4s_resident is the single-request loop's): the prompt is checked against each, and the one it continues furthest is used - pick_slot
         then sends it to that slot, as it does any prompt that extends a slot's stream.  The reason names the slot."""
-        if getattr(eng, "batch", 0):
-            streams = eng._slot_streams() if hasattr(eng, "_slot_streams") else []
-            if not streams:
-                return ids, "nothing held in any batch slot"
-        else:
-            held = getattr(eng, "q4s_resident", None)
-            cur_proc = getattr(eng, "proc", None)
-            streams = []
-            if held and held[0] is not None and held[0] is cur_proc and held[1] is not None:
-                streams.append((None, held[1]))
-            for k, rec in enumerate(reversed(list(getattr(eng, "q4s_recent", None) or ()))):
-                if not rec or len(rec) != 2:
-                    continue
-                p, s = rec
-                if p is not cur_proc or s is None or (held and s is held[1]):
-                    continue
-                streams.append((f"recent {k + 1}", s))
-            if not streams:
-                return ids, "nothing held" if not held else "the engine started again"
+        streams, empty_why = self._q4s_held_streams(eng)
+        if not streams:
+            return ids, empty_why
         if (kwargs or {}).get("preserve_thinking") is False:
             return ids, "the client asks for preserve_thinking false"
         marks = getattr(self, "_q4s_marks", None)
@@ -6477,11 +6588,20 @@ class Service:
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         fetched = self._note_unreadable_tool_images(messages, cancel)
-        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
-        if getattr(self, "family", None) == "qwen4" and not images_of(messages):
-            ids = self._q4s_resume_ids(ids, kwargs, tools=with_history_tools(tools, req), cancel=cancel)
-        elif getattr(self, "family", None) == "qwen4":
-            self._q4s_note(ids, "a request with pictures: no reuse check (the engine reads it from the start)", cancel=cancel)
+        if (getattr(self, "family", None) == "qwen4" and not images_of(messages)
+                and getattr(self.engine, "q4s_engine", False) is True and qwen4_reuse_on()):
+            marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
+            rendered = self.render_prompt(marked, marked_tools, kwargs)
+            req_tools = with_history_tools(tools, req)
+            ids, _pin = self._q4s_pin_prompt(rendered, changed, kwargs, tools=req_tools, cancel=cancel)
+            encoded_ids = ids
+            ids = self._q4s_resume_ids(ids, kwargs, tools=req_tools, cancel=cancel)
+        else:
+            ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
+            if getattr(self, "family", None) == "qwen4" and not images_of(messages):
+                ids = self._q4s_resume_ids(ids, kwargs, tools=with_history_tools(tools, req), cancel=cancel)
+            elif getattr(self, "family", None) == "qwen4":
+                self._q4s_note(ids, "a request with pictures: no reuse check (the engine reads it from the start)", cancel=cancel)
         if getattr(self, "family", None) == "qwen4" and getattr(self, "_last_stream", None):
             prev = self._last_stream
             n, c = min(len(prev), len(ids)), 0
@@ -6833,10 +6953,24 @@ class Service:
             s = dict(self.status if st is None else st)
         el = now - s.get("started", now)
         if s.get("first_token") is None:
-            pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused prefix counts
-            reused = int(getattr(self.engine, "reused", 0) or 0)
-            total = int((pr[1] if pr and pr[1] else s.get("prompt_tokens", 0)) or 0)
-            ms = float(getattr(self.engine, "progress_ms", 0) or 0)
+            req_tot = int(s.get("prompt_tokens", 0) or 0)
+            pbt = getattr(self.engine, "progress_by_total", None) or {}
+            entry = pbt.get(req_tot) if req_tot else None
+            if entry is not None:
+                pr = (entry[0], entry[1])
+                ms = float(entry[2] or 0.0)
+                reused = int(entry[3]) if entry[3] is not None else int(getattr(self.engine, "reused", 0) or 0)
+                total = int(entry[1])
+            else:
+                pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused prefix counts
+                reused = int(getattr(self.engine, "reused", 0) or 0)
+                total = int((pr[1] if pr and pr[1] else req_tot) or 0)
+                ms = float(getattr(self.engine, "progress_ms", 0) or 0)
+                # Guard against stale/cross-slot progress belonging to a different request's prompt length
+                if pr and req_tot and pr[1] != req_tot:
+                    pr = None
+                    reused = 0
+                    total = req_tot
             pct = (100.0 * reused / total) if total else 0.0
             if pr and pr[1]:
                 # Phase 0: report the NEW tokens actually being read and the reused prefix separately (no more "70,037 of 80,481" looking like a full read)
@@ -8326,6 +8460,9 @@ def make_handler(svc: Service):
             # #5004 (the config's "api_keys"): carry the key this request arrived on to Service.run(), where the
             # per-key limits count it.  Every inference path watches its cancel Event right after creating it.
             cancel._strata_key = getattr(self, "key_id", None)
+            cancel._strata_reasoning_unpin = (
+                (self.headers.get("X-Strata-Reasoning-Unpin") or "").strip().lower() in ("1", "true", "yes", "on")
+            )
             with svc.status_lock:
                 svc.active_cancels.add(cancel)
             sock = self.connection

@@ -1063,7 +1063,7 @@ public:
 
     size_t state_bytes() const override { return arena_bytes_ + static_cast<size_t>(radix_arena_.pool_bytes()); }
     bool save_state(int pos, StateSnapshot& out, cudaStream_t s, std::string& err) override {
-        if (S_ != 1 || T_ != 1 || radix_arena_.active()) { err = "save_state: requires single-slot non-loop non-radix mode"; return false; }
+        if (T_ != 1 || radix_arena_.active()) { err = "save_state: requires non-loop non-radix mode"; return false; }
         if (pos <= 0 || pos > max_ctx_) { err = "save_state: pos out of range"; return false; }
         const size_t gdn_sb = use_gdn_bf16_ ? gdn_state_bytes_bf16(gs_) : gdn_state_bytes(gs_);
         const size_t gdn_hb = gdn_hist_bytes(gs_);
@@ -1072,26 +1072,28 @@ public:
         const size_t seal_rb = static_cast<size_t>(kSealRingToks) * as_.nkv * as_.hd * 2;
         size_t gdn_tot = 0, attn_tot = 0;
         for (int il = 0; il < nl_; ++il) {
-            if (gdn_state_present(gdn_[il].st)) gdn_tot += gdn_sb + gdn_hb;
-            else if (attn_state_present(attn_[il].st)) {
-                if (attn_[il].st.ix_i8) { err = "save_state: halo two-pass indexer not supported"; return false; }
+            const int idx = base_ + il;
+            if (gdn_state_present(gdn_[idx].st)) gdn_tot += gdn_sb + gdn_hb;
+            else if (attn_state_present(attn_[idx].st)) {
+                if (attn_[idx].st.ix_i8) { err = "save_state: halo two-pass indexer not supported"; return false; }
                 attn_tot += ix_tb + sizeof(int32_t);
-                if (attn_[il].st.seal.k_seal) attn_tot += 2 * seal_sb + 2 * seal_rb + sizeof(int32_t);
+                if (attn_[idx].st.seal.k_seal) attn_tot += 2 * seal_sb + 2 * seal_rb + sizeof(int32_t);
             }
         }
         out.pos = pos;
-        out.layer_pos.assign(pos_.begin(), pos_.begin() + nl_);
+        out.layer_pos.assign(pos_.begin() + base_, pos_.begin() + base_ + nl_);
         out.gdn_blob.resize(gdn_tot);
         out.attn_blob.resize(attn_tot);
         uint8_t* gp = out.gdn_blob.data();
         uint8_t* ap = out.attn_blob.data();
         for (int il = 0; il < nl_; ++il) {
-            if (gdn_state_present(gdn_[il].st)) {
-                const void* src_s = use_gdn_bf16_ ? static_cast<const void*>(gdn_[il].st.S_bf16) : static_cast<const void*>(gdn_[il].st.S);
+            const int idx = base_ + il;
+            if (gdn_state_present(gdn_[idx].st)) {
+                const void* src_s = use_gdn_bf16_ ? static_cast<const void*>(gdn_[idx].st.S_bf16) : static_cast<const void*>(gdn_[idx].st.S);
                 MX_CK(cudaMemcpyAsync(gp, src_s, gdn_sb, cudaMemcpyDeviceToHost, s), err); gp += gdn_sb;
-                MX_CK(cudaMemcpyAsync(gp, gdn_[il].st.hist, gdn_hb, cudaMemcpyDeviceToHost, s), err); gp += gdn_hb;
-            } else if (attn_state_present(attn_[il].st)) {
-                const AttnState& st = attn_[il].st;
+                MX_CK(cudaMemcpyAsync(gp, gdn_[idx].st.hist, gdn_hb, cudaMemcpyDeviceToHost, s), err); gp += gdn_hb;
+            } else if (attn_state_present(attn_[idx].st)) {
+                const AttnState& st = attn_[idx].st;
                 MX_CK(cudaMemcpyAsync(ap, st.ix_tail, ix_tb, cudaMemcpyDeviceToHost, s), err); ap += ix_tb;
                 MX_CK(cudaMemcpyAsync(ap, st.ix_block_pos, sizeof(int32_t), cudaMemcpyDeviceToHost, s), err); ap += sizeof(int32_t);
                 if (st.seal.k_seal) {
@@ -1107,7 +1109,7 @@ public:
         return true;
     }
     bool restore_state(const StateSnapshot& in, cudaStream_t s, std::string& err) override {
-        if (!in.valid() || S_ != 1 || T_ != 1 || radix_arena_.active() ||
+        if (!in.valid() || T_ != 1 || radix_arena_.active() ||
             in.pos <= 0 || in.pos > max_ctx_ || in.layer_pos.size() != static_cast<size_t>(nl_)) {
             err = "restore_state: invalid checkpoint";
             return false;
@@ -1119,11 +1121,12 @@ public:
         const size_t seal_rb = static_cast<size_t>(kSealRingToks) * as_.nkv * as_.hd * 2;
         size_t gdn_tot = 0, attn_tot = 0;
         for (int il = 0; il < nl_; ++il) {
-            if (gdn_state_present(gdn_[il].st)) gdn_tot += gdn_sb + gdn_hb;
-            else if (attn_state_present(attn_[il].st)) {
-                if (attn_[il].st.ix_i8) { err = "restore_state: halo two-pass indexer not supported"; return false; }
+            const int idx = base_ + il;
+            if (gdn_state_present(gdn_[idx].st)) gdn_tot += gdn_sb + gdn_hb;
+            else if (attn_state_present(attn_[idx].st)) {
+                if (attn_[idx].st.ix_i8) { err = "restore_state: halo two-pass indexer not supported"; return false; }
                 attn_tot += ix_tb + sizeof(int32_t);
-                if (attn_[il].st.seal.k_seal) attn_tot += 2 * seal_sb + 2 * seal_rb + sizeof(int32_t);
+                if (attn_[idx].st.seal.k_seal) attn_tot += 2 * seal_sb + 2 * seal_rb + sizeof(int32_t);
             }
         }
         if (in.gdn_blob.size() != gdn_tot || in.attn_blob.size() != attn_tot) {
@@ -1133,13 +1136,14 @@ public:
         const uint8_t* gp = in.gdn_blob.data();
         const uint8_t* ap = in.attn_blob.data();
         for (int il = 0; il < nl_; ++il) {
-            if (gdn_state_present(gdn_[il].st)) {
-                void* dst_s = use_gdn_bf16_ ? static_cast<void*>(gdn_[il].st.S_bf16) : static_cast<void*>(gdn_[il].st.S);
+            const int idx = base_ + il;
+            if (gdn_state_present(gdn_[idx].st)) {
+                void* dst_s = use_gdn_bf16_ ? static_cast<void*>(gdn_[idx].st.S_bf16) : static_cast<void*>(gdn_[idx].st.S);
                 MX_CK(cudaMemcpyAsync(dst_s, gp, gdn_sb, cudaMemcpyHostToDevice, s), err); gp += gdn_sb;
-                MX_CK(cudaMemcpyAsync(gdn_[il].st.hist, gp, gdn_hb, cudaMemcpyHostToDevice, s), err); gp += gdn_hb;
-                gdn_[il].pending = false;
-            } else if (attn_state_present(attn_[il].st)) {
-                const AttnState& st = attn_[il].st;
+                MX_CK(cudaMemcpyAsync(gdn_[idx].st.hist, gp, gdn_hb, cudaMemcpyHostToDevice, s), err); gp += gdn_hb;
+                gdn_[idx].pending = false;
+            } else if (attn_state_present(attn_[idx].st)) {
+                const AttnState& st = attn_[idx].st;
                 MX_CK(cudaMemcpyAsync(st.ix_tail, ap, ix_tb, cudaMemcpyHostToDevice, s), err); ap += ix_tb;
                 MX_CK(cudaMemcpyAsync(st.ix_block_pos, ap, sizeof(int32_t), cudaMemcpyHostToDevice, s), err); ap += sizeof(int32_t);
                 if (st.seal.k_seal) {
@@ -1149,10 +1153,10 @@ public:
                     MX_CK(cudaMemcpyAsync(st.seal.v_ring, ap, seal_rb, cudaMemcpyHostToDevice, s), err); ap += seal_rb;
                     MX_CK(cudaMemcpyAsync(st.seal.sealed_until, ap, sizeof(int32_t), cudaMemcpyHostToDevice, s), err); ap += sizeof(int32_t);
                 }
-                attn_[il].pending = false;
+                attn_[idx].pending = false;
             }
-            pos_[il] = in.layer_pos[il];
-            pending_n_[il] = 0;
+            pos_[idx] = in.layer_pos[il];
+            pending_n_[idx] = 0;
         }
         verify_mode_ = false;
         MX_CK(cudaStreamSynchronize(s), err);

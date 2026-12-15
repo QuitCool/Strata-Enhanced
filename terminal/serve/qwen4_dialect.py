@@ -15,6 +15,7 @@ transcripts: every prompt token count equal, 8 turns up to 55,708 tokens):
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import re
 
 
@@ -237,3 +238,51 @@ def thinking_enabled(kwargs: dict) -> bool:
     """Does the rendered generation prompt end inside `<think>` (the parser then starts in reasoning)?  Off is `enable_thinking=False` or `reasoning_effort='off'`."""
     kw = kwargs or {}
     return kw.get("enable_thinking") is not False and str(kw.get("reasoning_effort")).lower() != "off"
+
+
+_REASON_RE = re.compile(r"^(<\|im_start\|>system\nReasoning effort is set to )([A-Za-z_-]+)(\.(?:\n|<\|im_end\|>\n))")
+
+
+@dataclass(frozen=True)
+class PinResult:
+    text: str
+    pinned: bool
+    requested: str | None
+    held: str | None
+    reason: str          # PINNED | NO_HELD | NO_HEADER | SAME_LEVEL | OTHER_DIFF | SHORT_HELD | DISABLED | NOT_EXTENDING
+
+
+def pin_reasoning_level(new_text: str, held_text: str | None, held_tokens: int,
+                        enabled: bool = True, min_held: int = 4096) -> PinResult:
+    """Pin Qwen4's first-line reasoning level to the held stream's level so mid-session level switches keep the
+    resident prompt cache.  Pure function; caller must still verify that the tokenized pinned prompt extends held ids."""
+    mn = _REASON_RE.match(new_text or "")
+    mh = _REASON_RE.match(held_text or "") if held_text else None
+    req = mn.group(2) if mn else None
+    held = mh.group(2) if mh else None
+    if not enabled:
+        return PinResult(new_text, False, req, held, "DISABLED")
+    if not held_text:
+        return PinResult(new_text, False, req, None, "NO_HELD")
+    if held_tokens < min_held:
+        return PinResult(new_text, False, req, held, "SHORT_HELD")
+    if not mn or not mh:
+        return PinResult(new_text, False, req, held, "NO_HEADER")
+    if req == held:
+        return PinResult(new_text, False, req, held, "SAME_LEVEL")
+    if mn.group(3) != mh.group(3):
+        return PinResult(new_text, False, req, held, "OTHER_DIFF")
+    new_tail = new_text[mn.end():]
+    held_tail = held_text[mh.end():]
+    im_end = "<|im_end|>"
+    if im_end in held_tail:
+        held_sys = held_tail.split(im_end, 1)[0]
+        new_sys = new_tail.split(im_end, 1)[0] if im_end in new_tail else None
+        if new_sys != held_sys:
+            return PinResult(new_text, False, req, held, "OTHER_DIFF")
+    elif held_tail:
+        cmp_len = min(len(new_tail), len(held_tail))
+        if new_tail[:cmp_len] != held_tail[:cmp_len]:
+            return PinResult(new_text, False, req, held, "OTHER_DIFF")
+    cand = mn.group(1) + held + mn.group(3) + new_tail
+    return PinResult(cand, True, req, held, "PINNED")

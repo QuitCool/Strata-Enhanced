@@ -39,6 +39,9 @@
     Thinking level: none (default: thinking off - the best-working mode), low, medium-low, high or max/xhigh.
     Only the server default - a request can name its own level, and OpenCode's variants do.
 
+.PARAMETER Alpha
+    Steering vector dose passed to Set-Qwen4Steering.ps1, default 0.5.
+
 .PARAMETER Chunk
     Prompt chunk in tokens, default 8192. Bigger chunks read long prompts faster, but every extra chunk token
     also costs MTP scratch VRAM, which is taken from the expert cache: 32768 pushed the card down to 30 % of
@@ -55,6 +58,7 @@ param(
     [switch]$NoFollow,
     [ValidateSet('none', 'off', 'low', 'medium-low', 'high', 'xhigh', 'max')]
     [string]$Effort = 'none',
+    [double]$Alpha = 0.5,
     [int]$Chunk = 0,
     [int]$RamReserve = 8192,
     [int]$KvInit = 32768
@@ -150,7 +154,7 @@ if ($cvecOk -and $haveVec) {
     # always refresh the start args: they must be in the config for every start, and the writer is idempotent
     if (Test-Path -LiteralPath $steerScript) {
         Say '   refreshing the steering args'
-        & powershell -NoProfile -ExecutionPolicy Bypass -File $steerScript -NoPause -Chunk $Chunk -KvInit $KvInit 2>&1 | Where-Object { $_ -match '\[ok\]|\[x\]|\[!\]' } | ForEach-Object { Say ('   ' + $_.Trim()) }
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $steerScript -NoPause -Alpha $Alpha -Chunk $Chunk -KvInit $KvInit 2>&1 | Where-Object { $_ -match '\[ok\]|\[x\]|\[!\]' } | ForEach-Object { Say ('   ' + $_.Trim()) }
     }
 } elseif ($haveVec -and -not $cvecOk) {
     Ok 'uncensoring vectors present'
@@ -277,7 +281,7 @@ function New-Qwen4Entry([string]$Name, [bool]$Steer) {
         modelID       = $modelId
         name          = $Name
         family        = 'qwen4'
-        body          = [pscustomobject]@{ experimental_speed_projection = $Steer; reasoning_effort = 'none' }   # thinking off by default (no budget needed)
+        body          = [pscustomobject]@{ experimental_speed_projection = $Steer; reasoning_effort = 'none'; temperature = 0.7; top_p = 0.95; top_k = 20 }   # thinking off + default sampling
         compatibility = [pscustomobject]@{ reasoningField = 'reasoning_content'; maxTokensField = 'max_tokens' }
         capabilities  = [pscustomobject]@{
             tools       = $true

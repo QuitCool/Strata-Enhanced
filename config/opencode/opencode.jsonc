@@ -26,7 +26,7 @@
         "rea-agents@6.5.0",
         "mcp"
       ],
-      "enabled": true,
+      "enabled": false,
       "environment": {
         "GHIDRA_INSTALL_DIR": "C:\\ghidra_12.1.4_PUBLIC",
         "JAVA_HOME": "C:\\Program Files\\Eclipse Adoptium\\jdk-25.0.4.101-hotspot"
@@ -266,7 +266,7 @@
       }
     },
     "strata": {
-      "name": "Strata (local)",
+      "name": "local",
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
         "baseURL": "http://127.0.0.1:8080/v1"
@@ -278,7 +278,10 @@
           "family": "qwen4",
           "body": {
             "experimental_speed_projection": false,
-            "reasoning_effort": "none"
+            "reasoning_effort": "none",
+            "temperature": 0.7,
+            "top_p": 0.95,
+            "top_k": 20
           },
           "compatibility": {
             "reasoningField": "reasoning_content",
@@ -364,7 +367,10 @@
           "family": "qwen4",
           "body": {
             "experimental_speed_projection": true,
-            "reasoning_effort": "none"
+            "reasoning_effort": "none",
+            "temperature": 0.7,
+            "top_p": 0.95,
+            "top_k": 20
           },
           "compatibility": {
             "reasoningField": "reasoning_content",

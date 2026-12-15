@@ -37,7 +37,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <fstream>
 #include <iostream>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <memory>
 #include <mutex>
 #include <random>
@@ -88,6 +95,133 @@ inline void proto(const char* fmt, ...) {
 }
 
 inline double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+// Cross-platform available physical RAM in MiB (0 if unknown). Used to keep checkpoints within the user's free-RAM budget.
+inline uint64_t avail_ram_mib() {
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) return static_cast<uint64_t>(ms.ullAvailPhys >> 20);
+    return 0;
+#else
+    std::ifstream f("/proc/meminfo");
+    std::string k;
+    uint64_t v = 0;
+    std::string unit;
+    while (f >> k >> v >> unit) {
+        if (k == "MemAvailable:") return v >> 10;
+    }
+    return 0;
+#endif
+}
+
+inline int ckpt_turn_token() {
+    if (const char* e = std::getenv("STRATA_TURN_TOKEN")) {
+        const int v = std::atoi(e);
+        if (v > 0) return v;
+    }
+    return 248045;   // Qwen4 <|im_start|>
+}
+
+inline uint64_t ckpt_ram_reserve_mib() {
+    if (const char* e = std::getenv("STRATA_Q4_CKPT_RAM_RESERVE_MIB")) {
+        const long long v = std::atoll(e);
+        if (v >= 0) return static_cast<uint64_t>(v);
+    }
+    return 1536;   // leave >= 1.5 GiB free physical RAM for the OS and desktop apps
+}
+
+inline size_t ckpt_pool_limit(bool default_on) {
+    const char* env_ckpt = std::getenv("STRATA_Q4_PROMPT_CKPT");
+    bool on = default_on;
+    if (env_ckpt) {
+        std::string v(env_ckpt);
+        for (char& ch : v) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        on = !v.empty() && v != "0" && v != "false" && v != "off" && v != "no";
+    }
+    if (!on) return 0;
+    size_t n = 3;
+    if (const char* env_slots = std::getenv("STRATA_Q4_PROMPT_CKPT_SLOTS")) {
+        const int parsed = std::atoi(env_slots);
+        if (parsed >= 1 && parsed <= 8) n = static_cast<size_t>(parsed);
+    }
+    return n;
+}
+
+// Position of the last <|im_start|> token (just before the final assistant/user turn header), or 0 if none >= 64.
+inline int find_boundary_pos(const std::vector<int>& ids, int turn_tok) {
+    const int n = static_cast<int>(ids.size());
+    for (int i = n - 1; i >= 64; --i) {
+        if (ids[static_cast<size_t>(i)] == turn_tok && i < n) return i;
+    }
+    return 0;
+}
+
+// Position of the second <|im_start|> token (end of the system + tools prefix), or 0 if none >= 512.
+inline int find_root_pos(const std::vector<int>& ids, int turn_tok, int boundary_pos) {
+    int seen = 0;
+    const int lim = boundary_pos > 0 ? boundary_pos : static_cast<int>(ids.size());
+    for (int i = 0; i < lim; ++i) {
+        if (ids[static_cast<size_t>(i)] == turn_tok) {
+            ++seen;
+            if (seen == 2) return i >= 512 ? i : 0;
+        }
+    }
+    return 0;
+}
+
+struct SavedCkpt {
+    Q4Engine::PromptCheckpoint state;
+    std::vector<int> ids;
+    bool bypass = false;
+    bool pinned = false;
+    int cv = -1;
+};
+
+inline bool save_ckpt_budgeted(Q4Engine& E, std::vector<SavedCkpt>& ckpts, size_t ckpt_max,
+                               const std::vector<int>& prompt_ids, int pos, bool bypass, bool pinned, int cv,
+                               uint64_t reserve_mib, const char* tag) {
+    if (ckpt_max == 0 || pos < 64 || pos > static_cast<int>(prompt_ids.size())) return false;
+    for (const SavedCkpt& c : ckpts) {
+        if (c.state.pos == pos && c.bypass == bypass && c.cv == cv) return true;
+    }
+    // Enforce free-RAM reserve (~63 MiB per checkpoint + 128 MiB headroom).
+    constexpr uint64_t kCkptHeadroomMib = 128;
+    const uint64_t avail = avail_ram_mib();
+    if (avail > 0 && avail < reserve_mib + kCkptHeadroomMib) {
+        // Try evicting oldest non-pinned checkpoint first.
+        auto it = std::find_if(ckpts.begin(), ckpts.end(), [](const SavedCkpt& c) { return !c.pinned; });
+        if (it != ckpts.end()) ckpts.erase(it);
+        const uint64_t avail2 = avail_ram_mib();
+        if (avail2 > 0 && avail2 < reserve_mib + kCkptHeadroomMib) {
+            std::fprintf(stderr, "q4lite ckpt: skipped %s at %d (avail %llu MiB < reserve %llu MiB)
+",
+                         tag, pos, static_cast<unsigned long long>(avail2), static_cast<unsigned long long>(reserve_mib));
+            return false;
+        }
+    }
+    std::string cerr;
+    SavedCkpt entry;
+    if (!E.save_checkpoint(entry.state, cerr)) {
+        std::fprintf(stderr, "q4lite ckpt: save %s failed at %d (%s)
+", tag, pos, cerr.c_str());
+        return false;
+    }
+    entry.ids.assign(prompt_ids.begin(), prompt_ids.begin() + pos);
+    entry.bypass = bypass;
+    entry.pinned = pinned;
+    entry.cv = cv;
+    ckpts.erase(std::remove_if(ckpts.begin(), ckpts.end(), [&](const SavedCkpt& c) { return c.state.pos >= pos && !c.pinned; }), ckpts.end());
+    ckpts.push_back(std::move(entry));
+    while (ckpts.size() > ckpt_max) {
+        auto it = std::find_if(ckpts.begin(), ckpts.end(), [](const SavedCkpt& c) { return !c.pinned; });
+        if (it != ckpts.end()) ckpts.erase(it);
+        else ckpts.erase(ckpts.begin());
+    }
+    std::fprintf(stderr, "q4lite ckpt: saved %s at %d tokens (%zu/%zu in pool)
+", tag, pos, ckpts.size(), ckpt_max);
+    return true;
+}
 
 // stdin on its own thread: STOP is seen while a request runs
 class LineInput {
@@ -379,23 +513,12 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     bool res_bypass = false;   // the Loop mode the resident state was built in (a request of the other mode reads its prompt again)
     std::vector<int> tok;      // the tokens of the resident state (the last request's prompt and what it generated)
     int fed = 0;               // positions of tok whose KV / state is resident (== E.pos() when valid)
-    struct SavedCkpt {
-        Q4Engine::PromptCheckpoint state;
-        std::vector<int> ids;
-        bool bypass = false;
-    };
-    size_t ckpt_max = 0;
-    if (const char* env_ckpt = std::getenv("STRATA_Q4_PROMPT_CKPT")) {
-        std::string v(env_ckpt);
-        for (char& ch : v) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        if (!v.empty() && v != "0" && v != "false" && v != "off" && v != "no") {
-            ckpt_max = 4;
-            if (const char* env_slots = std::getenv("STRATA_Q4_PROMPT_CKPT_SLOTS")) {
-                const int n = std::atoi(env_slots);
-                if (n >= 1 && n <= 8) ckpt_max = static_cast<size_t>(n);
-            }
-            std::fprintf(stderr, "q4lite ckpt: prompt-end checkpoint pool enabled (%zu slots, STRATA_Q4_PROMPT_CKPT=1)\n", ckpt_max);
-        }
+    size_t ckpt_max = ckpt_pool_limit(/*default_on=*/true);
+    const int turn_tok = ckpt_turn_token();
+    const uint64_t ckpt_reserve_mib = ckpt_ram_reserve_mib();
+    if (ckpt_max > 0) {
+        std::fprintf(stderr, "q4lite ckpt: boundary+root checkpoint pool enabled (%zu slots, turn=%d, ram_reserve=%llu MiB)\n",
+                     ckpt_max, turn_tok, static_cast<unsigned long long>(ckpt_reserve_mib));
     }
     std::vector<SavedCkpt> ckpts;
     std::vector<float> lg;
@@ -507,9 +630,13 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         int done = start;
         bool cancelled = false;
         int last_off = 0, last_n = 0;   // the last prefill chunk: the drafter's rows need it once the first token is known
+        const int bnd_pos = (ckpt_max > 0 && !mm_req && !df2_dev && cfg.loop_passes < 2) ? find_boundary_pos(q.ids, turn_tok) : 0;
+        const int root_pos = (ckpt_max > 0 && !mm_req && !df2_dev && cfg.loop_passes < 2) ? find_root_pos(q.ids, turn_tok, bnd_pos) : 0;
         lg.clear();
         while (done < T0) {
-            const int n = std::min(cfg.chunk, T0 - done);
+            int n = std::min(cfg.chunk, T0 - done);
+            if (root_pos > done && done + n > root_pos) n = root_pos - done;
+            else if (bnd_pos > done && done + n > bnd_pos) n = bnd_pos - done;
             const bool last = done + n >= T0;
             if (!last) E.hint_next(q.ids.data() + done + n, std::min(cfg.chunk, T0 - done - n));   // the engine gathers the next chunk's PLE rows while the GPU runs this one
             if (mm_req) chunk_rows(E, mp, done, n, crow);   // the picture rows of this chunk replace the token embeddings
@@ -533,6 +660,12 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             }
             done += n;
             fed = done;
+            if (root_pos > 0 && done == root_pos) {
+                save_ckpt_budgeted(E, ckpts, ckpt_max, q.ids, root_pos, bypass, /*pinned=*/true, -1, ckpt_reserve_mib, "root");
+            }
+            if (bnd_pos > 0 && done == bnd_pos) {
+                save_ckpt_budgeted(E, ckpts, ckpt_max, q.ids, bnd_pos, bypass, /*pinned=*/false, -1, ckpt_reserve_mib, "boundary");
+            }
             const double ms = (now_s() - t0) * 1000.0;
             proto("PP %d %d %.0f %.1f", done, T0, ms, (done - start) / std::max(1e-9, ms / 1000.0));
             if (!last && in.stop.load()) { cancelled = true; break; }
@@ -543,22 +676,9 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             proto("DONE 0 %d %.1f 0.0 cancel 0 0 %d 0 0", T0, prompt_ms, start);
             continue;
         }
-        // Opt-in prompt-end checkpoint pool (STRATA_Q4_PROMPT_CKPT=1; ~63 MiB host RAM per slot, ~5 ms D2H copy):
-        // preserves prefix reuse across multi-turn follow-ups that strip/trim thinking, repair JSON, or follow a wrap-up pass.
-        if (ckpt_max > 0 && !mm_req && !df2_dev && T0 >= 64 && cfg.loop_passes < 2) {
-            std::string cerr;
-            SavedCkpt entry;
-            if (E.save_checkpoint(entry.state, cerr)) {
-                entry.ids.assign(q.ids.begin(), q.ids.end());
-                entry.bypass = bypass;
-                ckpts.erase(std::remove_if(ckpts.begin(), ckpts.end(), [&](const SavedCkpt& c) { return c.state.pos >= T0; }), ckpts.end());
-                ckpts.push_back(std::move(entry));
-                if (ckpts.size() > ckpt_max) ckpts.erase(ckpts.begin());
-            } else {
-                std::fprintf(stderr, "q4lite ckpt: disabled at %d (%s)\n", T0, cerr.c_str());
-                ckpts.clear();
-                ckpt_max = 0;
-            }
+        // Prompt-end fallback checkpoint when no <|im_start|> boundary was found in the prompt.
+        if (ckpt_max > 0 && bnd_pos == 0 && !mm_req && !df2_dev && T0 >= 64 && cfg.loop_passes < 2) {
+            save_ckpt_budgeted(E, ckpts, ckpt_max, q.ids, T0, bypass, /*pinned=*/false, -1, ckpt_reserve_mib, "prompt-end");
         }
 
         // ---- decode

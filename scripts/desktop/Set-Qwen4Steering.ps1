@@ -26,7 +26,7 @@
     Pass an empty string for a single-direction setup.
 
 .PARAMETER Alpha
-    Dose, applied to both directions. 1.0 (default) is the published profile.
+    Dose, applied to both directions. 0.5 (default) keeps benign prose clean while steering; 1.0 is the published profile.
 
 .PARAMETER Range
     Inclusive layer range, "first-last" (default "8-33", the published profile). "1-39" works too but touches
@@ -56,7 +56,7 @@
 param(
     [string]$Vector,
     [string]$Vector2,
-    [double]$Alpha = 1.0,
+    [double]$Alpha = 0.5,
     [string]$Range = '8-33',
     [string]$Config,
     [switch]$Off,
