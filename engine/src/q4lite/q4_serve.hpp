@@ -441,8 +441,8 @@ inline int pictures_prepare(const Q4Engine& E, const ServeCfg& cfg, GenReq& q, M
     std::string ierr;
     if (!cfg.vision->build(q.ids, q.images, cfg.max_ctx, cfg.n_embd, mp, ierr)) { proto("ERR image: %s", ierr.c_str()); return -1; }
     for (size_t i = 0; i < mp.tokens.size(); ++i) proto("IMG %zu %d", i + 1, mp.tokens[i]);
-    std::fprintf(stderr, "[vision] %zu picture(s), %zu picture rows, encoded in %.2f s (%s%s)\n", mp.tokens.size(), mp.emb.size() / static_cast<size_t>(mp.D), mp.encode_ms / 1000.0,
-                 cfg.vision->backend().c_str(), mp.any_cpu ? ", CPU for at least one" : "");
+    std::fprintf(stderr, "[vision] %zu picture(s), %zu picture rows, encoded in %.2f s (%s%s, %d cached)\n", mp.tokens.size(), mp.emb.size() / static_cast<size_t>(mp.D), mp.encode_ms / 1000.0,
+                 cfg.vision->backend().c_str(), mp.any_cpu ? ", CPU for at least one" : "", mp.cached_hits);
     q.ids = mp.ids;
     return 1;
 }

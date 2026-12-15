@@ -15,6 +15,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <deque>
 #include <memory>
 #include <string>
 #include <vector>
@@ -38,6 +40,7 @@ struct MmPrompt {
     std::vector<int> tokens;              // picture tokens of each picture
     double encode_ms = 0;
     bool any_cpu = false;                 // a picture went through the CPU encoder
+    int cached_hits = 0;                  // pictures served from the host-RAM embedding cache
     int D = 0;
 };
 
@@ -71,16 +74,35 @@ public:
         ling32::VisionCfg c = cfg_;
         if (o_.max_pixels > 0) c.max_pixels = std::min<int64_t>(c.max_pixels, o_.max_pixels);
         if (c.out_dim != D) { err = "the picture reader's output width " + std::to_string(c.out_dim) + " is not the model's " + std::to_string(D); return false; }
+        mp.cached_hits = 0;
+        const size_t vcache_max = vision_cache_limit();
         std::vector<ling32::PreparedImage> ims(files.size());
-        std::vector<std::vector<float>> pre(files.size());   // rows of .sve test records
+        std::vector<std::vector<float>> pre(files.size());   // rows of .sve test records or host-RAM cache hits
+        std::vector<ImgKey> keys(files.size());
+        std::vector<bool> key_ok(files.size(), false);
+        std::vector<bool> from_cache(files.size(), false);
         std::vector<int> tok;
         std::vector<std::pair<int, int>> grids;
         for (size_t i = 0; i < files.size(); ++i) {
-            if (files[i].size() > 4 && files[i].compare(files[i].size() - 4, 4, ".sve") == 0) {   // test hook: a finished picture record (strata-vision's own output) instead of a picture: the same engine path with the reference reader's rows
+            const bool is_sve = files[i].size() > 4 && files[i].compare(files[i].size() - 4, 4, ".sve") == 0;
+            if (is_sve) {   // test hook: a finished picture record (strata-vision's own output) instead of a picture: the same engine path with the reference reader's rows
                 if (!load_sve(files[i], pre[i], ims[i], err)) return false;
-            } else if (!ling32::vision_prepare_file(c, files[i], ims[i], err)) {
-                return false;
+                tok.push_back(ims[i].tokens());
+                grids.push_back({ims[i].gh, ims[i].gw});
+                continue;
             }
+            if (vcache_max > 0 && hash_image_file(files[i], c.max_pixels, D, keys[i])) {
+                key_ok[i] = true;
+                if (const CachedImg* hit = cache_lookup(keys[i])) {
+                    pre[i] = hit->emb;
+                    from_cache[i] = true;
+                    ++mp.cached_hits;
+                    tok.push_back(hit->tokens);
+                    grids.push_back({hit->gh, hit->gw});
+                    continue;
+                }
+            }
+            if (!ling32::vision_prepare_file(c, files[i], ims[i], err)) return false;
             tok.push_back(ims[i].tokens());
             grids.push_back({ims[i].gh, ims[i].gw});
         }
@@ -117,8 +139,14 @@ public:
         for (size_t i = 0; i < mp.ids.size();) {
             if (mp.ids[i] != c.image_token) { ++i; continue; }
             std::vector<float> e;
-            if (!pre[k].empty()) e = pre[k];
-            else if (!encode_one(ims[k], e, err, mp)) return false;
+            if (!pre[k].empty()) {
+                e = pre[k];
+            } else {
+                if (!encode_one(ims[k], e, err, mp)) return false;
+                if (vcache_max > 0 && key_ok[k] && !from_cache[k]) {
+                    cache_store(keys[k], tok[k], grids[k].first, grids[k].second, e, vcache_max);
+                }
+            }
             if (e.size() != static_cast<size_t>(tok[k]) * D) { err = "the picture reader returned " + std::to_string(e.size() / D) + " rows, expected " + std::to_string(tok[k]); return false; }
             std::copy(e.begin(), e.end(), mp.emb.begin() + static_cast<std::ptrdiff_t>(at * static_cast<size_t>(D)));
             for (int j = 0; j < tok[k]; ++j) mp.row[i + static_cast<size_t>(j)] = mp.emb.data() + (at + static_cast<size_t>(j)) * static_cast<size_t>(D);
@@ -178,12 +206,89 @@ private:
         return ling32::vision_encode_cpu(*cpu_, im, out, err, o_.threads);
     }
 
+    struct ImgKey {
+        uint64_t size_bytes = 0;
+        uint64_t content_hash = 0;
+        int64_t max_pixels = 0;
+        int D = 0;
+        bool operator==(const ImgKey& o) const {
+            return size_bytes == o.size_bytes && content_hash == o.content_hash && max_pixels == o.max_pixels && D == o.D;
+        }
+    };
+    struct CachedImg {
+        ImgKey key;
+        int tokens = 0;
+        int gh = 0;
+        int gw = 0;
+        std::vector<float> emb;
+    };
+    static size_t vision_cache_limit() {
+        const char* e = std::getenv("STRATA_VISION_CACHE_MAX");
+        if (!e || !*e) return 8;   // up to 8 images (~64 MiB host RAM max)
+        const int v = std::atoi(e);
+        return v <= 0 ? 0 : static_cast<size_t>(std::min(v, 32));
+    }
+    static bool hash_image_file(const std::string& path, int64_t max_pixels, int D, ImgKey& out) {
+        std::FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) return false;
+        uint64_t h = 14695981039346656037ull;   // FNV-1a 64-bit over exact file bytes (works across temp filenames)
+        uint64_t total = 0;
+        uint8_t buf[16384];
+        for (;;) {
+            const size_t n = std::fread(buf, 1, sizeof(buf), f);
+            if (n == 0) break;
+            total += n;
+            for (size_t i = 0; i < n; ++i) {
+                h ^= static_cast<uint64_t>(buf[i]);
+                h *= 1099511628211ull;
+            }
+        }
+        const bool ok = !std::ferror(f) && total > 0;
+        std::fclose(f);
+        if (!ok) return false;
+        out.size_bytes = total;
+        out.content_hash = h;
+        out.max_pixels = max_pixels;
+        out.D = D;
+        return true;
+    }
+    const CachedImg* cache_lookup(const ImgKey& k) {
+        for (size_t i = 0; i < img_cache_.size(); ++i) {
+            if (img_cache_[i].key == k) {
+                if (i + 1 != img_cache_.size()) {
+                    CachedImg hit = std::move(img_cache_[i]);
+                    img_cache_.erase(img_cache_.begin() + static_cast<std::ptrdiff_t>(i));
+                    img_cache_.push_back(std::move(hit));
+                }
+                return &img_cache_.back();
+            }
+        }
+        return nullptr;
+    }
+    void cache_store(const ImgKey& k, int tokens, int gh, int gw, const std::vector<float>& emb, size_t max_entries) {
+        for (size_t i = 0; i < img_cache_.size(); ++i) {
+            if (img_cache_[i].key == k) {
+                img_cache_.erase(img_cache_.begin() + static_cast<std::ptrdiff_t>(i));
+                break;
+            }
+        }
+        CachedImg c;
+        c.key = k;
+        c.tokens = tokens;
+        c.gh = gh;
+        c.gw = gw;
+        c.emb = emb;
+        img_cache_.push_back(std::move(c));
+        while (img_cache_.size() > max_entries) img_cache_.pop_front();
+    }
+
     VisionOpts o_;
     ling32::VisionCfg cfg_;
     bool use_gpu_ = true;
     std::unique_ptr<ling32::VisionGpu> gpu_;
     std::unique_ptr<ling32::VisionWeights> cpu_;
     ling32::VisionGpuStats gpu_stats_;
+    std::deque<CachedImg> img_cache_;
 };
 
 }  // namespace strata::q4lite
