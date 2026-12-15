@@ -194,8 +194,7 @@ inline bool save_ckpt_budgeted(Q4Engine& E, std::vector<SavedCkpt>& ckpts, size_
         if (it != ckpts.end()) ckpts.erase(it);
         const uint64_t avail2 = avail_ram_mib();
         if (avail2 > 0 && avail2 < reserve_mib + kCkptHeadroomMib) {
-            std::fprintf(stderr, "q4lite ckpt: skipped %s at %d (avail %llu MiB < reserve %llu MiB)
-",
+            std::fprintf(stderr, "q4lite ckpt: skipped %s at %d (avail %llu MiB < reserve %llu MiB)\n",
                          tag, pos, static_cast<unsigned long long>(avail2), static_cast<unsigned long long>(reserve_mib));
             return false;
         }
@@ -203,8 +202,7 @@ inline bool save_ckpt_budgeted(Q4Engine& E, std::vector<SavedCkpt>& ckpts, size_
     std::string cerr;
     SavedCkpt entry;
     if (!E.save_checkpoint(entry.state, cerr)) {
-        std::fprintf(stderr, "q4lite ckpt: save %s failed at %d (%s)
-", tag, pos, cerr.c_str());
+        std::fprintf(stderr, "q4lite ckpt: save %s failed at %d (%s)\n", tag, pos, cerr.c_str());
         return false;
     }
     entry.ids.assign(prompt_ids.begin(), prompt_ids.begin() + pos);
@@ -218,8 +216,7 @@ inline bool save_ckpt_budgeted(Q4Engine& E, std::vector<SavedCkpt>& ckpts, size_
         if (it != ckpts.end()) ckpts.erase(it);
         else ckpts.erase(ckpts.begin());
     }
-    std::fprintf(stderr, "q4lite ckpt: saved %s at %d tokens (%zu/%zu in pool)
-", tag, pos, ckpts.size(), ckpt_max);
+    std::fprintf(stderr, "q4lite ckpt: saved %s at %d tokens (%zu/%zu in pool)\n", tag, pos, ckpts.size(), ckpt_max);
     return true;
 }
 
